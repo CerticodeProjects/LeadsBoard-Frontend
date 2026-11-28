@@ -8,57 +8,65 @@
 ## 1. Overview & Architecture
 
 The LeadsBoard backend ingests, normalizes, deduplicates, stores, and serves B2B lead data received primarily from upstream automations (e.g. n8n pipelines, Google Sheets master sync) and external services. It provides:
-1. **Webhook Ingestion Endpoints** for upstream automation (n8n) with secret token verification.
+1. **Webhook Ingestion Endpoints** for upstream automation (n8n) with secret API key verification (`lb_sec_...`).
 2. **Lead CRUD Endpoints** with intermediate search, multi-field filtering, sorting, pagination, and streamed CSV export.
 3. **Dashboard Statistics & Summary Endpoints** for metric aggregations.
-4. **Flexible Multi-Tier Authentication**:
-   - **Webhook Secret Token** (`Authorization: Bearer <WEBHOOK_SECRET>` or `X-Webhook-Token: <token>`) for n8n pipelines.
-   - **API Keys** (`X-API-Key: <key>` or `api_key=<key>`) with per-key custom rate limits for external services and client integrations.
-   - **Sanctum Auth** (`Authorization: Bearer <sanctum_token>`) for frontend SPAs and user sessions.
+4. **Normalized 3NF Tier & Scope Architecture**:
+   - Four normalized tiers: `free`, `pro`, `enterprise`, `developer`.
+   - Granular scopes (`leads:read`, `leads:write`, `leads:export`, `leads:import`, `tags:*`, `stats:read`, `webhooks:post`).
+   - Dual-bucket rate limiting (Account Aggregate + Key Budget) with daily quota ceilings.
+   - Dynamic field masking via `LeadResource` (e.g. `contact_number: null` for Free tier).
+5. **Customer Portal & Developer Tools (`/developer`)**:
+   - Self-service API key management within user subscription tier ceilings.
+   - Dynamic scope presets (Read Only, Write Only, Full Access).
+   - Real-time API trace telemetry (`/developer/traces`) with status, latency, and payload inspection.
+6. **Administrative Tier Management Workbench (`/tiers`)**:
+   - Frontend management interface gated to administrators (`role === 'admin'`).
+   - Full tier CRUD consuming `/api/v1/admin/tiers`.
+   - Live quota configuration, scope toggles, and deletion safety guards.
 
 ---
 
-## 2. Authentication Methods
+## 2. Authentication Methods & Tiers
 
-### Method A: Webhook Secret Token (For n8n Automation)
-Used on `/api/v1/webhook/*` routes. Set `WEBHOOK_SECRET` in your `.env` file.
+### Method A: Secret API Key (For n8n Pipelines & Automation)
+Used on `/api/v1/webhook/*` routes. Webhooks authenticate using database-backed Secret API keys (`lb_sec_...`) possessing the `webhooks:post` scope. (The legacy `.env` `WEBHOOK_SECRET` has been phased out).
 
-**Headers:**
-```http
-Authorization: Bearer YOUR_WEBHOOK_SECRET
-```
-*Or via custom header:*
-```http
-X-Webhook-Token: YOUR_WEBHOOK_SECRET
-```
-
-### Method B: API Key (For Third-Party / External Integrations)
-Used on `/api/v1/external/*` routes. Keys are managed in the `api_keys` table and hashed with SHA-256 for security. 
-
-> [!NOTE]
-> Each API key has its own **Rate Limit** (requests per minute) configured in the dashboard. If the limit is set to `0`, requests are unlimited.
+**Pre-seeded Test Key:** `lb_sec_n8n_test_automation_key` (Developer Tier)
 
 **Headers:**
 ```http
-X-API-Key: jb_live_xxxxxxxxxxxxxxxxxxxxxxxxxxxx
+X-API-Key: lb_sec_n8n_test_automation_key
 ```
 *Or via Bearer:*
 ```http
-Authorization: Bearer jb_live_xxxxxxxxxxxxxxxxxxxxxxxxxxxx
-```
-*Or via Query Parameter:*
-```http
-GET /api/v1/external/leads?api_key=jb_live_xxxxxxxxxxxxxxxxxxxxxxxxxxxx
+Authorization: Bearer lb_sec_n8n_test_automation_key
 ```
 
-**Rate Limiting Response (`429 Too Many Requests`):**
-If the assigned rate limit is exceeded, the API blocks the request and returns a `429` status along with standard rate limit headers (`Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`).
-```json
-{
-  "message": "Rate limit exceeded for this API key.",
-  "retry_after_seconds": 15
-}
+### Method B: Public & Secret API Keys (For External Integrations)
+Used on `/api/v1/external/*` routes. Keys are generated via the Developer Portal or Blade Admin and hashed with SHA-256.
+
+- **Public Keys (`lb_pub_...`)**: For client-side widgets. Restricted to read-only scopes (`leads:read`, `tags:read`, `stats:read`).
+- **Secret Keys (`lb_sec_...`)**: For server integrations. Support mutation and export scopes subject to tier ceiling.
+
+**Headers:**
+```http
+X-API-Key: lb_sec_xxxxxxxxxxxxxxxxxxxxxxxxxxxx
 ```
+*Or via Bearer:*
+```http
+Authorization: Bearer lb_sec_xxxxxxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+**Rate Limiting & Tier Ceilings:**
+Protected by a dual-bucket rate limiter. If a rate limit or daily quota is exceeded, the API returns `429 Too Many Requests` with `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers.
+
+| Tier Slug | Name | Rate Limit | Daily Quota | Max Keys | Sensitive Fields |
+|---|---|---|---|---|---|
+| `free` | Free Client | 60 req/min | 5,000 req | 3 | Phone Masked (`null`) |
+| `pro` | Pro / Growth | 300 req/min | 50,000 req | 10 | Unmasked |
+| `enterprise` | Enterprise | 1,200 req/min | 500,000 req | 50 | Unmasked |
+| `developer` | Developer / Internal | 2,400 req/min | 1,000,000 req | 100 | Unmasked |
 
 ### Method C: Sanctum Bearer Token (For Frontend / SPA / Authenticated Users)
 Used on protected `/api/v1/*` routes. Obtained via the `/api/v1/auth/login` endpoint.
@@ -416,11 +424,24 @@ The application includes a minimal, responsive Blade web dashboard built accordi
   - One-click CSV Export retaining active filter criteria and sort order.
   - Paginated navigation.
 
-### 4.1. API Key Management
-A dedicated **🔑 API Keys** section (`/dashboard/api-keys`) is available in the dashboard for managing integration access securely.
-- **Generate:** Create new keys with a human-readable label. The plain-text key is shown exactly *once* for security.
-- **Rate Limits:** You can edit any key to apply dynamic rate limits (e.g., `60` req/min, or `0` for unlimited). These limits are instantly enforced by the `ValidateApiKey` middleware on external API routes.
-- **Status & Revocation:** Keys can be temporarily deactivated (unchecked) or permanently revoked and deleted from the database.
+### 4.1. API Key Management (Internal Laravel Blade)
+A dedicated **🔑 API Keys** section (`/dashboard/api-keys`) and **Tiers** section (`/dashboard/tiers`) are available in the Blade dashboard for administrators and developers.
+
+### 4.2. Frontend Customer Portal & Developer Workbench (`/developer`)
+Built with React and Vite:
+- **Plan Entitlement Overview**: Displays the authenticated subscriber's plan badge, rate limits, daily quotas, and allowed scopes.
+- **Dynamic Scope Resolution**: Scopes are populated dynamically from backend `meta.all_scopes`, allowing custom backend scopes to reflect immediately without code updates.
+- **Scope Presets**: Quick-select presets (`Read Only`, `Write Only`, `Full Access`) matching permissible tier ceilings.
+- **Key Cards & Modal**: View active keys, prefix, creation date, last used timestamp, custom rate limit override, and instant rotation.
+- **Trace Telemetry (`/developer/traces`)**: Interactive table of API requests showing method, path, HTTP status, execution latency, caller key, IP address, and payload inspection.
+
+### 4.3. Admin Tier Management Page (`/tiers`)
+Admin-only page in the React frontend:
+- **Role Guard**: Conditionally rendered in `Sidebar.jsx` and protected on route `/tiers` only when `user.role === 'admin'`.
+- **Summary Metrics**: Real-time counts for Total Tiers, Total Subscriptions, and Governed API Keys.
+- **Tier Cards**: View quotas, rate limits, export & bulk flags, and assigned scopes.
+- **Tier Modal**: Create and edit subscription tiers with real-time validation and resource-grouped scope checkboxes.
+- **Safety Guards**: Safe deletion check prevents deleting tiers that have active subscriptions or governed keys.
 
 ---
 
