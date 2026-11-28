@@ -12,7 +12,8 @@ import Button from '../components/ui/Button';
 import styles from './DeveloperPage.module.css';
 
 // ── All known scopes matching backend ApiScope seeds ──
-const ALL_SCOPES = [
+// These serve as the static fallback; the backend also sends `meta.all_scopes`
+const STATIC_ALL_SCOPES = [
   { value: 'leads:read',    label: 'Leads Read',    resource: 'leads',    action: 'read'    },
   { value: 'leads:write',   label: 'Leads Write',   resource: 'leads',    action: 'write'   },
   { value: 'leads:delete',  label: 'Leads Delete',  resource: 'leads',    action: 'delete'  },
@@ -24,6 +25,25 @@ const ALL_SCOPES = [
   { value: 'stats:read',    label: 'Stats Read',    resource: 'stats',    action: 'read'    },
   { value: 'webhooks:post', label: 'Webhooks Post', resource: 'webhooks', action: 'post'    },
 ];
+
+/**
+ * Build the ALL_SCOPES list from meta.all_scopes (backend) or fall back to static.
+ * The backend sends scope names as plain strings (e.g. "leads:read").
+ */
+function buildAllScopes(metaAllScopes) {
+  const sourceValues = metaAllScopes?.length > 0 ? metaAllScopes : STATIC_ALL_SCOPES.map(s => s.value);
+  return sourceValues.map(value => {
+    const existing = STATIC_ALL_SCOPES.find(s => s.value === value);
+    if (existing) return existing;
+    const [resource, action] = value.split(':');
+    return {
+      value,
+      label: `${resource.charAt(0).toUpperCase() + resource.slice(1)} ${action.charAt(0).toUpperCase() + action.slice(1)}`,
+      resource: resource || 'other',
+      action: action || value,
+    };
+  });
+}
 
 const SCOPE_PRESETS = [
   { value: 'read-only',  label: 'Read Only',   description: 'leads:read, tags:read, stats:read, leads:export' },
@@ -222,6 +242,9 @@ function ApiKeysPanel() {
   const tierSlug = meta.tier ?? 'free';
   const tierStyle = getTierStyle(tierSlug);
 
+  // Derive all scopes dynamically from backend meta, fall back to static list
+  const allScopes = buildAllScopes(meta.all_scopes);
+
   const handleCopy   = (text) => { navigator.clipboard.writeText(text); toast.success('Copied to clipboard'); };
   const handleDelete = (key)  => { if (window.confirm(`Revoke "${key.name}"? This action cannot be undone.`)) deleteMutation.mutate(key.id); };
   const handleRotate = (key)  => { if (window.confirm(`Rotate "${key.name}"? The current key will be immediately invalidated.`)) rotateMutation.mutate(key.id); };
@@ -232,7 +255,7 @@ function ApiKeysPanel() {
     <div className={styles.panel}>
 
       {/* ── Tier entitlement panel ── */}
-      <TierInfoPanel meta={meta} tierStyle={tierStyle} />
+      <TierInfoPanel meta={meta} tierStyle={tierStyle} allScopes={allScopes} />
 
       {/* ── Summary / action bar ── */}
       <div className={styles.summaryBar}>
@@ -294,6 +317,7 @@ function ApiKeysPanel() {
               key={key.id}
               apiKey={key}
               tierMeta={meta}
+              allScopes={allScopes}
               expanded={expandedKeyId === key.id}
               onToggleExpand={() => setExpandedKeyId(expandedKeyId === key.id ? null : key.id)}
               onCopy={handleCopy}
@@ -312,6 +336,7 @@ function ApiKeysPanel() {
       {showCreateModal && (
         <CreateKeyModal
           tierInfo={meta}
+          allScopes={allScopes}
           onClose={() => setShowCreateModal(false)}
           onCreated={(result) => {
             queryClient.invalidateQueries({ queryKey: ['developer', 'api-keys'] });
@@ -325,6 +350,7 @@ function ApiKeysPanel() {
         <EditKeyModal
           apiKey={editingKey}
           tierInfo={meta}
+          allScopes={allScopes}
           onClose={() => setEditingKey(null)}
           onSaved={() => {
             queryClient.invalidateQueries({ queryKey: ['developer', 'api-keys'] });
@@ -339,9 +365,9 @@ function ApiKeysPanel() {
 
 // ── Tier Info Panel ──
 
-function TierInfoPanel({ meta, tierStyle }) {
+function TierInfoPanel({ meta, tierStyle, allScopes }) {
   const allowedScopes  = meta.allowed_scopes || [];
-  const allScopeValues = ALL_SCOPES.map(s => s.value);
+  const allScopeValues = (allScopes || []).map(s => s.value);
 
   if (!meta.tier) return null;
 
@@ -395,10 +421,11 @@ function TierInfoPanel({ meta, tierStyle }) {
 
 // ── Key Card ──
 
-function KeyCard({ apiKey, tierMeta, expanded, onToggleExpand, onCopy, onDelete, onRotate, onEdit, onToggleActive, revealedKey, onDismissRevealed }) {
+function KeyCard({ apiKey, tierMeta, allScopes, expanded, onToggleExpand, onCopy, onDelete, onRotate, onEdit, onToggleActive, revealedKey, onDismissRevealed }) {
   const isPublic  = apiKey.key_type === 'public';
   const TypeIcon  = isPublic ? Globe : Lock;
   const tierStyle = getTierStyle(apiKey.tier);
+  const resolvedAllScopes = allScopes || STATIC_ALL_SCOPES;
 
   return (
     <div className={`${styles.keyCard} ${!apiKey.is_active ? styles.keyInactive : ''}`}>
@@ -476,7 +503,7 @@ function KeyCard({ apiKey, tierMeta, expanded, onToggleExpand, onCopy, onDelete,
             <h4 className={styles.detailLabel}>Scopes</h4>
             <div className={styles.scopesList}>
               {(apiKey.scopes?.includes('*')
-                ? ALL_SCOPES.map(s => s.value)
+                ? resolvedAllScopes.map(s => s.value)
                 : apiKey.scopes ?? []
               ).map((scope) => <ScopeChip key={scope} scope={scope} />)}
               {(!apiKey.scopes || apiKey.scopes.length === 0) && (
@@ -535,7 +562,7 @@ function KeyCard({ apiKey, tierMeta, expanded, onToggleExpand, onCopy, onDelete,
 
 // ── Create Key Modal ──
 
-function CreateKeyModal({ onClose, onCreated, tierInfo }) {
+function CreateKeyModal({ onClose, onCreated, tierInfo, allScopes }) {
   const [name,           setName]           = useState('');
   const [keyType,        setKeyType]        = useState('secret');
   const [selectedScopes, setSelectedScopes] = useState([]);
@@ -544,12 +571,14 @@ function CreateKeyModal({ onClose, onCreated, tierInfo }) {
   const [submitting,     setSubmitting]     = useState(false);
   const [error,          setError]          = useState(null);
 
+  const baseScopes = allScopes || STATIC_ALL_SCOPES;
+
   const availableScopes = useMemo(() => {
     const base = keyType === 'public'
-      ? ALL_SCOPES.filter(s => !PUBLIC_FORBIDDEN_SCOPES.includes(s.value))
-      : ALL_SCOPES;
+      ? baseScopes.filter(s => !PUBLIC_FORBIDDEN_SCOPES.includes(s.value))
+      : baseScopes;
     return base;
-  }, [keyType]);
+  }, [keyType, baseScopes]);
 
   const isScopeAllowed = (scopeValue) => {
     if (!tierInfo?.allowed_scopes?.length) return true;
@@ -640,9 +669,10 @@ function CreateKeyModal({ onClose, onCreated, tierInfo }) {
 
 // ── Edit Key Modal ──
 
-function EditKeyModal({ apiKey, tierInfo, onClose, onSaved }) {
+function EditKeyModal({ apiKey, tierInfo, allScopes, onClose, onSaved }) {
+  const baseScopes = allScopes || STATIC_ALL_SCOPES;
   const [name,           setName]           = useState(apiKey.name);
-  const [selectedScopes, setSelectedScopes] = useState(apiKey.scopes?.includes('*') ? ALL_SCOPES.map(s => s.value) : (apiKey.scopes || []));
+  const [selectedScopes, setSelectedScopes] = useState(apiKey.scopes?.includes('*') ? baseScopes.map(s => s.value) : (apiKey.scopes || []));
   const [usePreset,      setUsePreset]      = useState('');
   const [rateLimit,      setRateLimit]      = useState(apiKey.rate_limit_per_minute ?? '');
   const [submitting,     setSubmitting]     = useState(false);
@@ -652,8 +682,8 @@ function EditKeyModal({ apiKey, tierInfo, onClose, onSaved }) {
   const keyType  = isPublic ? 'public' : 'secret';
 
   const availableScopes = useMemo(() => {
-    return isPublic ? ALL_SCOPES.filter(s => !PUBLIC_FORBIDDEN_SCOPES.includes(s.value)) : ALL_SCOPES;
-  }, [isPublic]);
+    return isPublic ? baseScopes.filter(s => !PUBLIC_FORBIDDEN_SCOPES.includes(s.value)) : baseScopes;
+  }, [isPublic, baseScopes]);
 
   const isScopeAllowed = (scopeValue) => {
     if (!tierInfo?.allowed_scopes?.length) return true;
